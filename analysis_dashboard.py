@@ -1690,6 +1690,13 @@ def run_component_analysis(df, outdir):
 # terms such as United States) are too broad to apply whole, so their
 # headings are scored one by one and only the passing ones are listed.
 
+# Bump whenever retention_long / retention_base / assign_retention_tiers /
+# retention_workbook change what they return. The dashboard passes it into
+# its cached wrappers, because st.cache_data only notices edits to the
+# wrapper itself: Streamlit Cloud reloads new code without clearing the
+# cache, and a result built by an older engine would otherwise be reused.
+RETENTION_ENGINE_VERSION = 4
+
 RETENTION_DEFAULTS = {
     "core_min": 10, "core_cv": 0.40, "core_trend": -10.0,
     "sup_min": 5, "sup_cv": 0.50, "sup_trend": -15.0,
@@ -3724,20 +3731,21 @@ def compute_period_rollup(long: pd.DataFrame) -> pd.DataFrame:
 # recomputed on every threshold change.
 
 @st.cache_data(show_spinner=False)
-def compute_retention_long(full: pd.DataFrame) -> pd.DataFrame:
+def compute_retention_long(full: pd.DataFrame,
+                           engine_version: int = RETENTION_ENGINE_VERSION) -> pd.DataFrame:
     return retention_long(full)
 
 
 @st.cache_data(show_spinner=False)
-def compute_retention_base(long: pd.DataFrame, full: pd.DataFrame,
-                           years: tuple) -> dict:
+def compute_retention_base(long: pd.DataFrame, full: pd.DataFrame, years: tuple,
+                           engine_version: int = RETENTION_ENGINE_VERSION) -> dict:
     return retention_base(long, full, list(years))
 
 
 @st.cache_data(show_spinner=False)
 def compute_retention_workbook(ht: pd.DataFrame, sub: pd.DataFrame,
-                               gt: pd.DataFrame, years: tuple,
-                               settings: tuple) -> bytes:
+                               gt: pd.DataFrame, years: tuple, settings: tuple,
+                               engine_version: int = RETENTION_ENGINE_VERSION) -> bytes:
     return retention_workbook(ht, sub, gt, list(years), dict(settings))
 
 
@@ -5166,8 +5174,9 @@ def run_dashboard() -> None:
                         "sup_trend": sup_tr, "umbrella": umb_n, "sub_min": sub_min}
 
             with st.spinner("Scoring subject terms…"):
-                ret_long = compute_retention_long(circ_full)
-                base = compute_retention_base(ret_long, circ_full, tuple(ret_years))
+                ret_long = compute_retention_long(circ_full, RETENTION_ENGINE_VERSION)
+                base = compute_retention_base(ret_long, circ_full, tuple(ret_years),
+                                              RETENTION_ENGINE_VERSION)
             ht, sub, gt = assign_retention_tiers(base, settings)
             n_years = len(ret_years)
             counts = ht["Tier"].value_counts().reindex(TIER_ORDER, fill_value=0)
@@ -5304,7 +5313,8 @@ def run_dashboard() -> None:
                 st.download_button(
                     "⬇ Criteria workbook (.xlsx)",
                     data=compute_retention_workbook(ht, sub, gt, tuple(ret_years),
-                                                    tuple(sorted(settings.items()))),
+                                                    tuple(sorted(settings.items())),
+                                                    RETENTION_ENGINE_VERSION),
                     file_name="subject_retention_criteria.xlsx",
                     mime="application/vnd.openxmlformats-officedocument."
                          "spreadsheetml.sheet", key="dl_ret_xlsx",
