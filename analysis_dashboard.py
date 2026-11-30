@@ -1857,8 +1857,8 @@ def retention_base(long, df, years, value_col="Loans (In House + Not In House)")
     Metric tables for the chosen years (tiers are assigned separately, so
     threshold changes don't recompute this). Returns a dict:
       head_terms  topical head terms (record counted once per head term)
-      headings    topical full headings (for umbrella drill-downs)
       genre       genre/form head terms
+      subdivided  every subdivided heading (film/video excluded)
       av_terms    number of film/video headings set aside
     """
     years = list(years)
@@ -1871,10 +1871,6 @@ def retention_base(long, df, years, value_col="Loans (In House + Not In House)")
                               "Head term", years, totals, value_col)
     n_head = subj.groupby("Head term")["Heading"].nunique()
     ht["Distinct Headings"] = ht["Head term"].map(n_head).astype(int)
-    hd = _consistency_metrics(subj.drop_duplicates(["_row_id", "Heading"]),
-                              "Heading", years, totals, value_col)
-    hd.insert(0, "Head term", hd["Heading"].map(
-        subj.drop_duplicates("Heading").set_index("Heading")["Head term"]))
     # Genre/form terms are scored as standalone terms. A subdivided heading
     # under a genre head term ("Poetry--History and criticism") stays out of
     # both tables: it is about the genre rather than an instance of it.
@@ -1884,9 +1880,27 @@ def retention_base(long, df, years, value_col="Loans (In House + Not In House)")
                                "Heading", years, totals, value_col)
           .rename(columns={"Heading": "Genre/form term"})
           if not gen.empty else pd.DataFrame())
-    return {"head_terms": ht, "headings": hd, "genre": gt,
+    # Every subdivided heading in the collection (topical or under a genre/form
+    # main heading; film and video set aside), scored once and then sorted
+    # into umbrella criteria, headings covered by a Core main heading, and
+    # headings that add protection (see assign_retention_tiers).
+    sd_src = lw[(lw["Kind"] != "AV / film")
+                & lw["Heading"].str.contains("--", regex=False)]
+    sd = (_consistency_metrics(sd_src.drop_duplicates(["_row_id", "Heading"]),
+                               "Heading", years, totals, value_col)
+          if not sd_src.empty else pd.DataFrame(columns=["Heading"]))
+    first = sd_src.drop_duplicates("Heading").set_index("Heading")
+    sd.insert(1, "Main heading", sd["Heading"].map(first["Head term"]))
+    return {"head_terms": ht, "genre": gt, "subdivided": sd,
             "av_terms": int(lw.loc[lw["Kind"] == "AV / film", "Heading"].nunique()),
             "years": years, "totals": totals}
+
+
+SUBDIVIDED_COVERAGE = [
+    "Criterion (umbrella)",          # main heading too broad to protect whole
+    "Covered by Core main heading",  # already protected by its main heading
+    "Adds protection",               # main heading isn't Core; this heading is
+]
 
 
 def _passes(t, min_loans, max_cv, min_trend, n_years):
@@ -1896,8 +1910,20 @@ def _passes(t, min_loans, max_cv, min_trend, n_years):
 
 def assign_retention_tiers(base, s=None):
     """
-    Tier every head term and flag umbrella terms. `s` overrides
-    RETENTION_DEFAULTS. Returns (head_terms, umbrella_subdivisions, genre).
+    Tier every head term, flag umbrella terms, and sort the steady subdivided
+    headings by what they add. `s` overrides RETENTION_DEFAULTS.
+    Returns (head_terms, subdivided, genre).
+
+    subdivided: every subdivided heading with steady use (loans every year,
+    at least `sub_min` in the slowest year, Core CV and trend limits), ranked
+    by total loans, with a Coverage column:
+      Criterion (umbrella)          main heading is Core but too broad to
+                                    protect whole, so this heading is the
+                                    retention criterion
+      Covered by Core main heading  already protected by its main heading
+      Adds protection               main heading isn't Core (or is a genre
+                                    term), so this heading catches steady use
+                                    the main-heading tiers miss
     """
     s = {**RETENTION_DEFAULTS, **(s or {})}
     n = len(base["years"])
@@ -1913,14 +1939,23 @@ def assign_retention_tiers(base, s=None):
     ht = (ht.sort_values(["_o", "Avg Loans / Yr"], ascending=[True, False])
           .drop(columns="_o").reset_index(drop=True))
 
-    umb = ht.loc[(ht["Tier"] == "Core") & (ht["Umbrella"] == "Umbrella"),
-                 "Head term"].tolist()
-    hd = base["headings"]
-    subs = hd[hd["Head term"].isin(umb) & hd["Heading"].str.contains("--", regex=False)]
-    subs = subs[_passes(subs, s["sub_min"], s["core_cv"], s["core_trend"], n)].copy()
-    subs["_o"] = subs["Head term"].map({t: i for i, t in enumerate(umb)})
-    subs = (subs.sort_values(["_o", "Avg Loans / Yr"], ascending=[True, False])
-            .drop(columns="_o").reset_index(drop=True))
+    sd = base["subdivided"]
+    if "Years Used" in sd.columns and not sd.empty:
+        sd = sd[_passes(sd, s["sub_min"], s["core_cv"], s["core_trend"], n)].copy()
+    else:
+        sd = sd.iloc[0:0].copy()
+    tier = ht.set_index("Head term")["Tier"]
+    umb = set(ht.loc[(ht["Tier"] == "Core") & (ht["Umbrella"] == "Umbrella"),
+                     "Head term"])
+    main_tier = sd["Main heading"].map(tier)
+    sd.insert(0, "Coverage", np.select(
+        [sd["Main heading"].isin(umb), main_tier == "Core"],
+        SUBDIVIDED_COVERAGE[:2], default=SUBDIVIDED_COVERAGE[2]))
+    sd.insert(3, "Main Heading Tier", main_tier.fillna("Genre/form"))
+    if "Total Loans" in sd.columns:
+        sd = sd.sort_values(["Total Loans", "Heading"], ascending=[False, True])
+    sd = sd.reset_index(drop=True)
+    sd.insert(0, "Rank", np.arange(1, len(sd) + 1))
 
     gt = base["genre"]
     if not gt.empty:
@@ -1929,7 +1964,7 @@ def assign_retention_tiers(base, s=None):
             _passes(gt, s["core_min"], s["core_cv"], s["core_trend"], n), "Yes", "No"))
         gt = gt[gt["Years Used"] >= 1].sort_values(
             ["Passes Core Tests", "Avg Loans / Yr"], ascending=[False, False])
-    return ht, subs, gt
+    return ht, sd, gt
 
 
 def retention_sensitivity(base, s=None):
@@ -1961,7 +1996,7 @@ def retention_by_discipline(ht):
     return out.round(1).reset_index().rename(columns={"index": "Discipline"})
 
 
-def retention_workbook(ht, subs, gt, years, s=None):
+def retention_workbook(ht, sub, gt, years, s=None):
     """
     The criteria as an .xlsx (bytes). The Tier, Umbrella and test columns are
     live formulas pointing at the Settings sheet, so a committee can change a
@@ -2002,6 +2037,8 @@ def retention_workbook(ht, subs, gt, years, s=None):
         ("Supporting: minimum share trend (%/yr)", s["sup_trend"], ""),
         ("Umbrella flag: minimum distinct headings", s["umbrella"],
          "Head terms this broad are applied by subdivision"),
+        ("Subdivided headings: minimum loans in weakest year", s["sub_min"],
+         "Steady-use floor for subdivided headings"),
     ]
     st_.append(["Retention criteria settings"])
     st_.append(["Edit the yellow cells; Tier and test columns recalculate."])
@@ -2035,7 +2072,7 @@ def retention_workbook(ht, subs, gt, years, s=None):
         st_.cell(r, 2).fill, st_.cell(r, 2).font = YEL, BLUE
     for col, w in zip("ABC", (44, 10, 64)):
         st_.column_dimensions[col].width = w
-    CM, CC, CT, SM, SC, STR, UM = [f"Settings!$B${r}" for r in range(5, 12)]
+    CM, CC, CT, SM, SC, STR, UM, SB = [f"Settings!$B${r}" for r in range(5, 13)]
 
     first, last = L(5), L(4 + ny)           # yearly loan columns on Head terms
     c_used, c_low, c_avg, c_cv, c_tr, c_hd = (L(5 + ny + i) for i in range(6))
@@ -2081,7 +2118,7 @@ def retention_workbook(ht, subs, gt, years, s=None):
                     "Share trend (%/yr)"], widths + [10] * ny + [9, 9, 7, 12])
         for i, (_, r) in enumerate(frame.iterrows(), start=2):
             rng = f"{a}{i}:{b}{i}"
-            labels = [r[c] for c in label_cols]
+            labels = [r.get(c) for c in label_cols]   # flag column is filled below
             if flag:
                 labels[0] = flag(i, lo, cv, L(k + ny + 4))
             ws.append([*labels, *[int(r[y]) for y in years],
@@ -2097,17 +2134,30 @@ def retention_workbook(ht, subs, gt, years, s=None):
         ws.freeze_panes = L(k + 1) + "2"
         return ws
 
-    u = metric_sheet("Umbrella subdivisions", ["Head term", "Heading"], subs, [28, 62])
+    # Steady Use is a formula: loans every year, weakest year >= the
+    # subdivided floor, and the Core CV and trend limits. Coverage reflects
+    # the tiers when exported.
+    k = 5
+    yr = f"{L(k + 1)}{{i}}:{L(k + ny)}{{i}}"
+    u = metric_sheet("Subdivided headings",
+                     ["Steady Use", "Coverage", "Rank", "Main heading", "Heading"],
+                     sub, [10, 26, 6, 28, 62],
+                     flag=lambda i, lo, cv, tr:
+                     f'=IF(AND(COUNTIF({yr.format(i=i)},">0")={ny},{lo}{i}>={SB},'
+                     f'{cv}{i}<={CC},{tr}{i}>={CT}),"Yes","No")')
+    u.auto_filter.ref = f"A1:{L(u.max_column)}{len(sub) + 1}"
     if not gt.empty:
         g = gt[gt["Years Used"] >= ny]
         metric_sheet("Genre-form terms", ["Passes Core Tests", "Genre/form term"], g,
                      [12, 40],
                      flag=lambda i, lo, cv, tr:
                      f'=IF(AND({lo}{i}>={CM},{cv}{i}<={CC},{tr}{i}>={CT}),"Yes","No")')
-    u.cell(len(subs) + 3, 1,
-           "Subdivision test: used every year, at least the Settings sub-minimum "
-           f"({s['sub_min']}) loans each year, and the Core CV and trend limits. "
-           "Values reflect the settings when exported.").font = F
+    u.cell(len(sub) + 3, 1,
+           "Coverage: 'Criterion (umbrella)' = main heading is Core but too broad to "
+           "protect whole, so this heading is the criterion; 'Covered by Core main "
+           "heading' = already protected; 'Adds protection' = main heading isn't Core, "
+           "so this heading adds steady use the main-heading list would miss. "
+           "Coverage reflects the settings when exported.").font = F
 
     buf = io.BytesIO()
     wb.save(buf)
@@ -2131,11 +2181,14 @@ def run_retention_analysis(df, outdir, years=None):
         return None
     long = retention_long(df)
     base = retention_base(long, df, years, value_col)
-    ht, subs, gt = assign_retention_tiers(base)
+    ht, sub, gt = assign_retention_tiers(base)
     counts = ht["Tier"].value_counts().reindex(TIER_ORDER, fill_value=0)
     print("  " + " · ".join(f"{t}: {n:,}" for t, n in counts.items()))
+    cov = sub["Coverage"].value_counts().reindex(SUBDIVIDED_COVERAGE, fill_value=0)
+    print("  Steady subdivided headings: "
+          + " · ".join(f"{c}: {n:,}" for c, n in cov.items()))
     for name, frame in [("retention_head_terms.csv", ht),
-                        ("retention_umbrella_subdivisions.csv", subs),
+                        ("retention_subdivided_headings.csv", sub),
                         ("retention_genre_form_terms.csv", gt),
                         ("retention_sensitivity.csv", retention_sensitivity(base))]:
         path = os.path.join(outdir, name)
@@ -2143,7 +2196,7 @@ def run_retention_analysis(df, outdir, years=None):
         print(f"  -> {path}")
     path = os.path.join(outdir, "subject_retention_criteria.xlsx")
     with open(path, "wb") as fh:
-        fh.write(retention_workbook(ht, subs, gt, years))
+        fh.write(retention_workbook(ht, sub, gt, years))
     print(f"  -> {path}")
     return ht
 
@@ -3682,10 +3735,10 @@ def compute_retention_base(long: pd.DataFrame, full: pd.DataFrame,
 
 
 @st.cache_data(show_spinner=False)
-def compute_retention_workbook(ht: pd.DataFrame, subs: pd.DataFrame,
+def compute_retention_workbook(ht: pd.DataFrame, sub: pd.DataFrame,
                                gt: pd.DataFrame, years: tuple,
                                settings: tuple) -> bytes:
-    return retention_workbook(ht, subs, gt, list(years), dict(settings))
+    return retention_workbook(ht, sub, gt, list(years), dict(settings))
 
 
 TIER_COLORS = {"Core": "#0B7A55", "Supporting": "#2F6FB3",
@@ -5115,7 +5168,7 @@ def run_dashboard() -> None:
             with st.spinner("Scoring subject terms…"):
                 ret_long = compute_retention_long(circ_full)
                 base = compute_retention_base(ret_long, circ_full, tuple(ret_years))
-            ht, subs, gt = assign_retention_tiers(base, settings)
+            ht, sub, gt = assign_retention_tiers(base, settings)
             n_years = len(ret_years)
             counts = ht["Tier"].value_counts().reindex(TIER_ORDER, fill_value=0)
             loans_by_tier = ht.groupby("Tier")["Total Loans"].sum()
@@ -5160,28 +5213,60 @@ def run_dashboard() -> None:
             st.dataframe(view, width="stretch", hide_index=True,
                          column_config={"CV": st.column_config.NumberColumn(format="%.2f")})
             st.caption(f"{len(view):,} shown. 'Umbrella' marks head terms with at "
-                       f"least {umb_n} distinct headings; apply those by subdivision "
-                       "(below), not whole.")
+                       f"least {umb_n} distinct headings; apply those by their "
+                       "subdivided headings (below), not whole.")
 
-            st.markdown("#### Umbrella terms: which subdivisions pass")
+            st.markdown("#### Subdivided headings with steady use")
+            st.caption("Every subdivided heading in the collection, under any main "
+                       "heading, that had loans in every year, at least "
+                       f"{sub_min} in the slowest year, CV ≤ {core_cv:.2f} and share "
+                       f"trend ≥ {core_tr:g}%/yr, ranked by total loans (each "
+                       "record counts once per heading). Coverage says what each "
+                       "one adds to the main-heading list above.")
+            cov_help = {
+                "Criterion (umbrella)": "Main heading is Core but too broad to "
+                    "protect whole, so this heading is the retention criterion.",
+                "Covered by Core main heading": "Already protected because its "
+                    "main heading is Core.",
+                "Adds protection": "Main heading isn't Core (or is a genre term), "
+                    "so this heading catches steady use the main-heading list "
+                    "would miss.",
+            }
+            cov_counts = sub["Coverage"].value_counts().reindex(
+                SUBDIVIDED_COVERAGE, fill_value=0)
+            for col, c in zip(st.columns(3), SUBDIVIDED_COVERAGE):
+                col.metric(c, f"{int(cov_counts[c]):,}", help=cov_help[c])
+
             umb = ht.loc[(ht["Tier"] == "Core") & (ht["Umbrella"] == "Umbrella"),
                          "Head term"].tolist()
-            if not umb:
-                st.caption("No Core head term is broad enough to count as an umbrella "
-                           "at the current setting.")
-            else:
-                pick = st.selectbox("Umbrella head term", umb, key="ret_umb")
-                one = subs[subs["Head term"] == pick]
-                n_h = int(ht.loc[ht["Head term"] == pick, "Distinct Headings"].iloc[0])
-                st.caption(f"{len(one):,} of {n_h:,} headings under **{pick}** pass "
-                           f"(min {sub_min} loans every year, Core CV and trend limits).")
-                if len(one):
-                    st.dataframe(one.drop(columns=["Head term"]), width="stretch",
-                                 hide_index=True)
-                none_pass = [t for t in umb if t not in set(subs["Head term"])]
-                if none_pass:
-                    st.caption("No subdivision passes for: " + ", ".join(none_pass)
-                               + ". Use item-level use for these.")
+            others = sorted(set(sub["Main heading"].dropna()) - set(umb))
+            c1, c2, c3, c4 = st.columns([2, 2, 2, 1])
+            cov_f = c1.multiselect("Coverage", SUBDIVIDED_COVERAGE,
+                                   default=SUBDIVIDED_COVERAGE, key="ret_cov")
+            main_f = c2.selectbox("Main heading", ["All main headings"] + umb + others,
+                                  key="ret_main",
+                                  help="Umbrella main headings are listed first.")
+            disc_f2 = c3.multiselect("Discipline", list(DISCIPLINE_ORDER),
+                                     default=list(DISCIPLINE_ORDER), key="ret_sub_disc")
+            show_n = c4.number_input("Show", 10, 10000, 50, 10, key="ret_sub_n")
+            view = sub[sub["Coverage"].isin(cov_f) & sub["Discipline"].isin(disc_f2)]
+            if main_f != "All main headings":
+                view = view[view["Main heading"] == main_f]
+                if main_f in umb:
+                    n_h = int(ht.loc[ht["Head term"] == main_f,
+                                     "Distinct Headings"].iloc[0])
+                    st.caption(f"{len(view):,} of {n_h:,} headings under "
+                               f"**{main_f}** have steady use.")
+            st.caption(f"{len(view):,} match; showing the top "
+                       f"{min(len(view), int(show_n)):,} by loans. Rank is the "
+                       "position among all steady subdivided headings.")
+            st.dataframe(view.head(int(show_n)), width="stretch", hide_index=True,
+                         column_config={"CV": st.column_config.NumberColumn(
+                             format="%.2f")})
+            none_pass = [t for t in umb if t not in set(sub["Main heading"])]
+            if none_pass:
+                st.caption("Umbrella main headings with no steady subdivided heading: "
+                           + ", ".join(none_pass) + ". Use item-level use for these.")
 
             st.markdown("#### Balance across disciplines")
             disc = retention_by_discipline(ht)
@@ -5218,22 +5303,23 @@ def run_dashboard() -> None:
             with c1:
                 st.download_button(
                     "⬇ Criteria workbook (.xlsx)",
-                    data=compute_retention_workbook(ht, subs, gt, tuple(ret_years),
+                    data=compute_retention_workbook(ht, sub, gt, tuple(ret_years),
                                                     tuple(sorted(settings.items()))),
                     file_name="subject_retention_criteria.xlsx",
                     mime="application/vnd.openxmlformats-officedocument."
                          "spreadsheetml.sheet", key="dl_ret_xlsx",
-                    help="Head terms, umbrella subdivisions and genre terms. Tiers "
-                         "are formulas tied to a Settings sheet.")
+                    help="Head terms, subdivided headings with steady use, and "
+                         "genre terms. Tiers are formulas tied to a Settings sheet.")
             with c2:
                 download_button_for_df(ht, "⬇ Head terms CSV",
                                        "retention_head_terms.csv", key="dl_ret_ht")
             with c3:
-                download_button_for_df(subs, "⬇ Umbrella subdivisions CSV",
-                                       "retention_umbrella_subdivisions.csv",
+                download_button_for_df(sub, "⬇ Subdivided headings CSV",
+                                       "retention_subdivided_headings.csv",
                                        key="dl_ret_sub")
             st.caption("To apply: match a weeding candidate list against these terms. "
-                       "Core (or a passing umbrella subdivision) → retain; Supporting "
+                       "Core main heading, or a subdivided heading marked Criterion "
+                       "(umbrella) → retain; Supporting "
                        "and the item circulated in the window → retain; Review → "
                        "liaison; otherwise use your standard criteria.")
 
@@ -5589,8 +5675,18 @@ every year but fail both. "Not a criterion" terms missed a year.
 - Supporting term and the item circulated in the window → retain.
 - Review term → send to the subject liaison with the five-year figures.
 - Otherwise → your standard item-level criteria.
-- Umbrella head terms (very many distinct headings, such as United
-  States) are too broad to apply whole; use the subdivision drill-down.
+- **Subdivided headings with steady use** lists every subdivided
+  heading in the collection that had loans every year, a floor on its
+  slowest year, and CV and trend within the Core limits, ranked by total
+  loans. Its Coverage column says what each one adds:
+  - *Criterion (umbrella)*: the main heading (United States, Women) is
+    Core but too broad to protect whole, so protect these subdivided
+    headings instead. Filter Coverage to this value for the list.
+  - *Covered by Core main heading*: already protected.
+  - *Adds protection*: the main heading isn't Core, so this heading
+    catches steady use the main-heading list would miss. Worth deciding
+    as a group whether these become criteria too.
+  Pick a main heading to see just its subdivided headings.
 - Check the discipline balance. If a discipline's share of Core terms
   is well below its share of loans (often the sciences), use other
   criteria there: currency, e-book availability, program needs.
