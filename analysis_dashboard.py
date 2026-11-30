@@ -181,9 +181,12 @@ def categorize_discipline(sub):
     if sub.startswith("BF"):
         return "Sciences"
     first = sub[0]
-    if first in {"Q", "R", "S", "T", "U", "V"}:
+    if first in {"Q", "R", "S", "T"}:
         return "Sciences"
-    if first in {"G", "H", "J", "K", "L"}:
+    # U (Military Science) and V (Naval Science) sit with the social sciences:
+    # defense, military policy and security studies are taught and collected
+    # there, alongside the H and J material on the same topics.
+    if first in {"G", "H", "J", "K", "L", "U", "V"}:
         return "Social & Behavioral Sciences"
     if first in {"C", "D", "E", "F", "M", "N", "P", "B"}:
         return "Humanities"
@@ -1690,12 +1693,14 @@ def run_component_analysis(df, outdir):
 # terms such as United States) are too broad to apply whole, so their
 # headings are scored one by one and only the passing ones are listed.
 
-# Bump whenever retention_long / retention_base / assign_retention_tiers /
-# retention_workbook change what they return. The dashboard passes it into
-# its cached wrappers, because st.cache_data only notices edits to the
-# wrapper itself: Streamlit Cloud reloads new code without clearing the
-# cache, and a result built by an older engine would otherwise be reused.
-RETENTION_ENGINE_VERSION = 4
+# Bump whenever the engine changes what a cached dashboard step returns:
+# how the upload is prepared (LC class, discipline, ...) or what the
+# retention functions return. The dashboard passes it into load_circulation()
+# and the retention wrappers, because st.cache_data only notices edits to a
+# wrapper's own code: Streamlit Cloud reloads new code without clearing the
+# cache, so a result built by older engine code would otherwise be reused.
+# Steps further down hash the loaded data, so they follow automatically.
+ENGINE_VERSION = 5
 
 RETENTION_DEFAULTS = {
     "core_min": 10, "core_cv": 0.40, "core_trend": -10.0,
@@ -3028,7 +3033,7 @@ REQUIRED_CIRC_COLS = {
 
 
 @st.cache_data(show_spinner=False)
-def load_circulation(file_bytes: bytes) -> pd.DataFrame:
+def load_circulation(file_bytes: bytes, engine_version: int = ENGINE_VERSION) -> pd.DataFrame:
     """Read the circulation CSV and attach LC/discipline metadata.
 
     Also detects the fiscal-year window and populates the engine's
@@ -3732,20 +3737,20 @@ def compute_period_rollup(long: pd.DataFrame) -> pd.DataFrame:
 
 @st.cache_data(show_spinner=False)
 def compute_retention_long(full: pd.DataFrame,
-                           engine_version: int = RETENTION_ENGINE_VERSION) -> pd.DataFrame:
+                           engine_version: int = ENGINE_VERSION) -> pd.DataFrame:
     return retention_long(full)
 
 
 @st.cache_data(show_spinner=False)
 def compute_retention_base(long: pd.DataFrame, full: pd.DataFrame, years: tuple,
-                           engine_version: int = RETENTION_ENGINE_VERSION) -> dict:
+                           engine_version: int = ENGINE_VERSION) -> dict:
     return retention_base(long, full, list(years))
 
 
 @st.cache_data(show_spinner=False)
 def compute_retention_workbook(ht: pd.DataFrame, sub: pd.DataFrame,
                                gt: pd.DataFrame, years: tuple, settings: tuple,
-                               engine_version: int = RETENTION_ENGINE_VERSION) -> bytes:
+                               engine_version: int = ENGINE_VERSION) -> bytes:
     return retention_workbook(ht, sub, gt, list(years), dict(settings))
 
 
@@ -4063,7 +4068,7 @@ def run_dashboard() -> None:
 
     # ----- Load data ------------------------------------------------------------
     try:
-        circ_full = load_circulation(circ_file.getvalue())
+        circ_full = load_circulation(circ_file.getvalue(), ENGINE_VERSION)
     except Exception as exc:
         st.error(f"Could not read circulation CSV: {exc}")
         st.stop()
@@ -5174,9 +5179,9 @@ def run_dashboard() -> None:
                         "sup_trend": sup_tr, "umbrella": umb_n, "sub_min": sub_min}
 
             with st.spinner("Scoring subject terms…"):
-                ret_long = compute_retention_long(circ_full, RETENTION_ENGINE_VERSION)
+                ret_long = compute_retention_long(circ_full, ENGINE_VERSION)
                 base = compute_retention_base(ret_long, circ_full, tuple(ret_years),
-                                              RETENTION_ENGINE_VERSION)
+                                              ENGINE_VERSION)
             ht, sub, gt = assign_retention_tiers(base, settings)
             n_years = len(ret_years)
             counts = ht["Tier"].value_counts().reindex(TIER_ORDER, fill_value=0)
@@ -5314,7 +5319,7 @@ def run_dashboard() -> None:
                     "⬇ Criteria workbook (.xlsx)",
                     data=compute_retention_workbook(ht, sub, gt, tuple(ret_years),
                                                     tuple(sorted(settings.items())),
-                                                    RETENTION_ENGINE_VERSION),
+                                                    ENGINE_VERSION),
                     file_name="subject_retention_criteria.xlsx",
                     mime="application/vnd.openxmlformats-officedocument."
                          "spreadsheetml.sheet", key="dl_ret_xlsx",
