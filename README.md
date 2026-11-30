@@ -68,8 +68,9 @@ holdings CSV to unlock the uncirculated-holdings weeding view.
   fiscal years (a partial year is detected and left out) on four tests:
   used every year, a floor on the weakest year, low year-to-year swing (CV),
   and no steady loss of share. Terms are tiered Core / Supporting / Review,
-  with Strict / Recommended / Generous presets, a drill-down for umbrella
-  terms (United States, France) showing which subdivisions pass, a
+  with Strict / Recommended / Generous presets, one ranked list of every
+  subdivided heading with steady use (marked as an umbrella criterion,
+  already covered by a Core main heading, or adding protection), a
   discipline balance check, genre/form terms scored separately, and an
   .xlsx export whose tiers are live formulas tied to a Settings sheet.
 - **E-Book Candidates** — high-demand titles with a rationale for each.
