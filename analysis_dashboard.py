@@ -1763,9 +1763,12 @@ def heading_kind(heading, vocab=""):
 @lru_cache(maxsize=None)
 def _retention_parse(subject_str):
     """
-    (heading, kind, head_term) for each heading in a Subjects field, with
-    source-vocabulary prefixes such as "(lcsh)" removed before the heading is
-    canonicalized, so "(lcsh)Drama" and "(lcgft)Drama" count as one term.
+    (heading, kind, head_term) for each heading in a Subjects field.
+
+    A vocabulary tag such as "(lcgft)" is set aside while the heading is
+    cleaned up and split, then put back on both the heading and its head term,
+    so "(lcgft)Drama" (a work that is a drama) and "Drama" (a work about
+    drama) stay separate terms, as in every other tab.
     """
     out = []
     for chunk in str(subject_str).split(";"):
@@ -1781,7 +1784,11 @@ def _retention_parse(subject_str):
             continue
         comps = heading_components(heading)
         head = comps[0][1] if comps else heading.split("--", 1)[0]
-        out.append((heading, heading_kind(heading, vocab), head))
+        kind = heading_kind(heading, vocab)
+        if vocab:
+            tag = f"({vocab})"
+            heading, head = tag + heading, tag + head
+        out.append((heading, kind, head))
     return tuple(dict.fromkeys(out))
 
 
